@@ -20,9 +20,13 @@ from .util import get_logger
 logger = None
 enable_trace = False
 
+# 앱의 수명 주기(시작 및 종료) 동안 실행될 로직을 정의하는 컨텍스트 매니저입니다.
+# FastAPI 앱이 시작될 때 초기화 작업을 수행하고, 종료될 때 리소스를 정리합니다.
 @contextlib.asynccontextmanager
 async def lifespan(app: fastapi.FastAPI):
     azure_credential: Union[AzureDeveloperCliCredential, ManagedIdentityCredential]
+    
+    # 배포 환경이 아닌 경우(로컬 개발 환경) Azure Developer CLI 자격 증명을 사용합니다.
     if not os.getenv("RUNNING_IN_PRODUCTION"):
         if tenant_id := os.getenv("AZURE_TENANT_ID"):
             logger.info("Using AzureDeveloperCliCredential with tenant_id %s", tenant_id)
@@ -31,17 +35,20 @@ async def lifespan(app: fastapi.FastAPI):
             logger.info("Using AzureDeveloperCliCredential")
             azure_credential = AzureDeveloperCliCredential()
     else:
+        # 프로덕션 환경에서는 관리 ID(Managed Identity)를 사용합니다.
         # User-assigned identity was created and set in api.bicep
         user_identity_client_id = os.getenv("AZURE_CLIENT_ID")
         logger.info("Using ManagedIdentityCredential with client_id %s", user_identity_client_id)
         azure_credential = ManagedIdentityCredential(client_id=user_identity_client_id)
 
+    # AI Project 클라이언트를 초기화합니다.
     endpoint = os.environ["AZURE_EXISTING_AIPROJECT_ENDPOINT"]
     project = AIProjectClient(
         credential=azure_credential,
         endpoint=endpoint,
     )
 
+    # 추적(Tracing) 기능이 활성화된 경우 Application Insights 연결 문자열을 가져와 설정합니다.
     if enable_trace:
         application_insights_connection_string = ""
         try:
@@ -58,11 +65,13 @@ async def lifespan(app: fastapi.FastAPI):
             configure_azure_monitor(connection_string=application_insights_connection_string)
 
 
+    # AI 서비스 엔드포인트 구성
     # Project endpoint has the form:   https://your-ai-services-account-name.services.ai.azure.com/api/projects/your-project-name
     # Inference endpoint has the form: https://your-ai-services-account-name.services.ai.azure.com/models
     # Strip the "/api/projects/your-project-name" part and replace with "/models":
     inference_endpoint = f"https://{urlparse(endpoint).netloc}/models"
 
+    # 채팅 완성(Chat Completion) 및 임베딩(Embeddings) 클라이언트를 초기화합니다.
     chat =  ChatCompletionsClient(
         endpoint=inference_endpoint,
         credential=azure_credential,
@@ -74,6 +83,7 @@ async def lifespan(app: fastapi.FastAPI):
         credential_scopes=["https://ai.azure.com/.default"],
     )
 
+    # 검색(Search) 서비스 설정을 초기화합니다 (RAG 패턴용).
     endpoint = os.environ.get('AZURE_AI_SEARCH_ENDPOINT')
     search_index_manager = None
     embed_dimensions = None
@@ -89,18 +99,20 @@ async def lifespan(app: fastapi.FastAPI):
             model = os.getenv('AZURE_AI_EMBED_DEPLOYMENT_NAME'),
             embeddings_client=embed
         )
-        # Create index and upload the documents only if index does not exist.
+        # 인덱스가 존재하지 않는 경우 생성하고 문서를 업로드합니다.
         logger.info(f"Creating index {os.getenv('AZURE_AI_SEARCH_INDEX_NAME')}.")
         await search_index_manager.ensure_index_created(
             vector_index_dimensions=embed_dimensions if embed_dimensions else 100)
     else:
         logger.info("The RAG search will not be used.")
 
+    # 초기화된 클라이언트들을 앱의 상태(state)에 저장하여 라우트에서 사용할 수 있게 합니다.
     app.state.chat = chat
     app.state.search_index_manager = search_index_manager
     app.state.chat_model = os.environ["AZURE_AI_CHAT_DEPLOYMENT_NAME"]
     yield
 
+    # 앱 종료 시 리소스를 정리(close)합니다.
     await project.close()
     await chat.close()
     if search_index_manager is not None:
@@ -108,9 +120,11 @@ async def lifespan(app: fastapi.FastAPI):
 
 
 def create_app():
+    # 로컬 개발 환경에서는 .env 파일에서 환경 변수를 로드합니다.
     if not os.getenv("RUNNING_IN_PRODUCTION"):
         load_dotenv(override=True)
 
+    # 로거 설정을 초기화합니다.
     global logger
     logger = get_logger(
         name="azureaiapp",
@@ -119,6 +133,7 @@ def create_app():
         log_to_console=True
     )
 
+    # 추적(Tracing) 활성화 여부를 확인합니다.
     enable_trace_string = os.getenv("ENABLE_AZURE_MONITOR_TRACING", "")
     global enable_trace
     enable_trace = False
@@ -137,9 +152,13 @@ def create_app():
     else:
         logger.info("Tracing is not enabled")
 
+    # FastAPI 앱 인스턴스를 생성합니다. lifespan 컨텍스트 매니저를 등록합니다.
     app = fastapi.FastAPI(lifespan=lifespan)
+    
+    # 정적 파일 경로를 마운트합니다 (React 프론트엔드 빌드 결과물 등).
     app.mount("/static", StaticFiles(directory="api/static"), name="static")
 
+    # 라우터를 포함시킵니다.
     from . import routes  # noqa
 
     app.include_router(routes.router)
